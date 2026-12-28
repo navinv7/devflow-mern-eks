@@ -1,0 +1,67 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: devflow-backend
+  namespace: devflow
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: devflow-backend
+  template:
+    metadata:
+      labels:
+        app: devflow-backend
+    spec:
+      containers:
+        - name: backend
+          image: devflow-backend:1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 5000
+          envFrom:
+            - configMapRef:
+                name: devflow-config
+          env:
+            - name: MONGO_URI
+              valueFrom:
+                secretKeyRef:
+                  name: devflow-secrets
+                  key: MONGO_URI
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: devflow-secrets
+                  key: JWT_SECRET
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 5000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 5000
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "300Mi"
+              cpu: "500m"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: devflow-backend
+  namespace: devflow
+spec:
+  selector:
+    app: devflow-backend
+  ports:
+    - port: 5000
+      targetPort: 5000
+  type: ClusterIP

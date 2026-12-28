@@ -1,0 +1,79 @@
+services:
+  mongo:
+    image: mongo:8.0
+    container_name: devflow-mongo-docker
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD}
+      MONGO_INITDB_DATABASE: devflow
+    ports:
+      - "27018:27017"
+    volumes:
+      - devflow-docker-mongo-data:/data/db
+    networks:
+      - devflow-net
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --username
+        - ${MONGO_ROOT_USERNAME}
+        - --password
+        - ${MONGO_ROOT_PASSWORD}
+        - --authenticationDatabase
+        - admin
+        - --eval
+        - "db.adminCommand('ping').ok"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: devflow-backend:1.0
+    container_name: devflow-backend-docker
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 5000
+      MONGO_URI: mongodb://${MONGO_ROOT_USERNAME}:${MONGO_ROOT_PASSWORD}@mongo:27017/devflow?authSource=admin
+      JWT_SECRET: ${JWT_SECRET}
+      CLIENT_URL: http://localhost:8080
+    ports:
+      - "5000:5000"
+    depends_on:
+      mongo:
+        condition: service_healthy
+    networks:
+      - devflow-net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: http://localhost:5000/api
+    image: devflow-frontend:1.0
+    container_name: devflow-frontend-docker
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    depends_on:
+      - backend
+    networks:
+      - devflow-net
+
+networks:
+  devflow-net:
+    external: true
+    name: devflow-net
+
+volumes:
+  devflow-docker-mongo-data:
+    external: true
+    name: devflow-docker-mongo-data

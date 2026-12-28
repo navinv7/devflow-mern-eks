@@ -1,0 +1,244 @@
+name: DevFlow AWS Deployment
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - "helm/**"
+      - ".github/workflows/deploy.yml"
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: devflow-deployment
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  CLUSTER_NAME: devflow-eks
+  NODEGROUP_NAME: devflow-workers
+  NAMESPACE: devflow
+
+jobs:
+  deploy:
+    name: Build and deploy DevFlow
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_GITHUB_ACTIONS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+
+      - name: Get ECR login
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Wait for EKS worker node group
+        run: |
+          aws eks wait nodegroup-active \
+            --cluster-name "$CLUSTER_NAME" \
+            --nodegroup-name "$NODEGROUP_NAME"
+
+      - name: Find EC2 worker public IP
+        id: node
+        run: |
+          ASG=$(aws eks describe-nodegroup \
+            --cluster-name "$CLUSTER_NAME" \
+            --nodegroup-name "$NODEGROUP_NAME" \
+            --query 'nodegroup.resources.autoScalingGroups[0].name' \
+            --output text)
+
+          INSTANCE_ID=$(aws autoscaling describe-auto-scaling-groups \
+            --auto-scaling-group-names "$ASG" \
+            --query 'AutoScalingGroups[0].Instances[?LifecycleState==`InService`].InstanceId | [0]' \
+            --output text)
+
+          NODE_IP=""
+
+          for attempt in $(seq 1 20); do
+            NODE_IP=$(aws ec2 describe-instances \
+              --instance-ids "$INSTANCE_ID" \
+              --query 'Reservations[0].Instances[0].PublicIpAddress' \
+              --output text)
+
+            if [ -n "$NODE_IP" ] && [ "$NODE_IP" != "None" ]; then
+              break
+            fi
+
+            sleep 15
+          done
+
+          if [ -z "$NODE_IP" ] || [ "$NODE_IP" = "None" ]; then
+            echo "Could not find worker public IP"
+            exit 1
+          fi
+
+          echo "ip=$NODE_IP" >> "$GITHUB_OUTPUT"
+          echo "DevFlow worker IP: $NODE_IP"
+
+      - name: Build and push backend
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          BACKEND_IMAGE="$REGISTRY/devflow-backend"
+
+          docker build \
+            -t "$BACKEND_IMAGE:$GITHUB_SHA" \
+            -t "$BACKEND_IMAGE:latest" \
+            ./backend
+
+          docker push "$BACKEND_IMAGE:$GITHUB_SHA"
+          docker push "$BACKEND_IMAGE:latest"
+
+      - name: Build and push frontend
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          FRONTEND_IMAGE="$REGISTRY/devflow-frontend"
+          API_URL="http://${{ steps.node.outputs.ip }}:30050/api"
+
+          docker build \
+            --build-arg VITE_API_URL="$API_URL" \
+            -t "$FRONTEND_IMAGE:$GITHUB_SHA" \
+            -t "$FRONTEND_IMAGE:latest" \
+            ./frontend
+
+          docker push "$FRONTEND_IMAGE:$GITHUB_SHA"
+          docker push "$FRONTEND_IMAGE:latest"
+
+      - name: Configure kubectl
+        run: |
+          aws eks update-kubeconfig \
+            --region "$AWS_REGION" \
+            --name "$CLUSTER_NAME"
+
+          kubectl get nodes
+
+      - name: Create namespace and application secrets
+        env:
+          MONGO_ROOT_USERNAME: ${{ secrets.MONGO_ROOT_USERNAME }}
+          MONGO_ROOT_PASSWORD: ${{ secrets.MONGO_ROOT_PASSWORD }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+        run: |
+          kubectl create namespace "$NAMESPACE" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+          export MONGO_URI=$(python3 -c 'import os,urllib.parse; print("mongodb://"+urllib.parse.quote_plus(os.environ["MONGO_ROOT_USERNAME"])+":"+urllib.parse.quote_plus(os.environ["MONGO_ROOT_PASSWORD"])+"@devflow-mongo:27017/devflow?authSource=admin")')
+
+          kubectl create secret generic devflow-secrets \
+            -n "$NAMESPACE" \
+            --from-literal=MONGO_ROOT_USERNAME="$MONGO_ROOT_USERNAME" \
+            --from-literal=MONGO_ROOT_PASSWORD="$MONGO_ROOT_PASSWORD" \
+            --from-literal=MONGO_INITDB_ROOT_USERNAME="$MONGO_ROOT_USERNAME" \
+            --from-literal=MONGO_INITDB_ROOT_PASSWORD="$MONGO_ROOT_PASSWORD" \
+            --from-literal=MONGO_URI="$MONGO_URI" \
+            --from-literal=MONGODB_URI="$MONGO_URI" \
+            --from-literal=JWT_SECRET="$JWT_SECRET" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Create gp3 storage class
+        run: |
+          cat <<'YAML' | kubectl apply -f -
+          apiVersion: storage.k8s.io/v1
+          kind: StorageClass
+          metadata:
+            name: gp3
+          provisioner: ebs.csi.aws.com
+          volumeBindingMode: WaitForFirstConsumer
+          allowVolumeExpansion: true
+          parameters:
+            type: gp3
+            encrypted: "true"
+          YAML
+
+      - name: Deploy DevFlow using Helm
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          NODE_IP: ${{ steps.node.outputs.ip }}
+        run: |
+          helm upgrade --install devflow ./helm/mern-three-tier \
+            --namespace "$NAMESPACE" \
+            --create-namespace \
+            --set backend.image.repository="$REGISTRY/devflow-backend" \
+            --set backend.image.tag="$GITHUB_SHA" \
+            --set frontend.image.repository="$REGISTRY/devflow-frontend" \
+            --set frontend.image.tag="$GITHUB_SHA" \
+            --set frontend.service.type=NodePort \
+            --set frontend.service.nodePort=30080 \
+            --set-string config.clientUrl="http://$NODE_IP:30080" \
+            --set mongodb.storage.storageClassName=gp3 \
+            --set ingress.enabled=false \
+            --wait \
+            --timeout 15m
+
+          # Expose the backend through a fixed NodePort for this
+          # temporary practice deployment.
+          kubectl patch service devflow-backend \
+            -n "$NAMESPACE" \
+            --type='json' \
+            -p='[{"op":"replace","path":"/spec/type","value":"NodePort"},{"op":"add","path":"/spec/ports/0/nodePort","value":30050}]'
+
+          kubectl rollout status deployment/devflow-backend \
+            -n "$NAMESPACE" --timeout=5m
+
+          kubectl rollout status deployment/devflow-frontend \
+            -n "$NAMESPACE" --timeout=5m
+
+          kubectl get pods,svc,pvc -n "$NAMESPACE"
+
+      - name: Install Prometheus and Grafana
+        env:
+          GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+        run: |
+          helm repo add prometheus-community \
+            https://prometheus-community.github.io/helm-charts
+
+          helm repo update
+
+          helm upgrade --install monitoring \
+            prometheus-community/kube-prometheus-stack \
+            --namespace monitoring \
+            --create-namespace \
+            --set grafana.service.type=ClusterIP \
+            --set grafana.persistence.enabled=false \
+            --set-string grafana.adminPassword="$GRAFANA_ADMIN_PASSWORD" \
+            --set prometheus.prometheusSpec.retention=1d \
+            --set prometheus.prometheusSpec.resources.requests.cpu=100m \
+            --set prometheus.prometheusSpec.resources.requests.memory=512Mi \
+            --set prometheus.prometheusSpec.resources.limits.memory=1Gi \
+            --set alertmanager.enabled=false \
+            --wait \
+            --timeout=15m
+
+          kubectl get pods -n monitoring
+
+      - name: Deployment summary
+        env:
+          NODE_IP: ${{ steps.node.outputs.ip }}
+        run: |
+          {
+            echo "## DevFlow AWS deployment"
+            echo ""
+            echo "- Website: http://$NODE_IP:30080"
+            echo "- Backend health: http://$NODE_IP:30050/api/health"
+            echo "- Grafana: port-forward localhost:3000"
+            echo "- Prometheus: port-forward localhost:9090"
+          } >> "$GITHUB_STEP_SUMMARY"
