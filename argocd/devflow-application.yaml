@@ -1,0 +1,25 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: devflow
+  namespace: argocd
+spec:
+  project: default
+
+  source:
+    repoURL: https://github.com/navinv7/devflow-mern-eks.git
+    targetRevision: main
+    path: helm/mern-three-tier
+    helm:
+      releaseName: devflow
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: devflow
+
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
+    syncOptions:
+      - CreateNamespace=false
